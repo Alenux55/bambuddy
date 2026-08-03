@@ -1290,6 +1290,7 @@ async def get_virtual_printer_settings(
     remote_interface_ip = await get_setting(db, "virtual_printer_remote_interface_ip")
     tailscale_disabled_raw = await get_setting(db, "virtual_printer_tailscale_disabled")
     archive_name_source = await get_setting(db, "virtual_printer_archive_name_source")
+    camera_fanout_raw = await get_setting(db, "experimental_p1_camera_fanout")
 
     from backend.app.models.virtual_printer import VP_MODE_ARCHIVE, normalize_vp_mode
 
@@ -1304,6 +1305,7 @@ async def get_virtual_printer_settings(
         "remote_interface_ip": remote_interface_ip or "",
         "tailscale_disabled": tailscale_disabled_raw == "true" if tailscale_disabled_raw else True,
         "archive_name_source": archive_name_source if archive_name_source in ("metadata", "filename") else "metadata",
+        "experimental_p1_camera_fanout": camera_fanout_raw == "true" if camera_fanout_raw else False,
         "status": virtual_printer_manager.get_status(),
     }
 
@@ -1318,6 +1320,7 @@ async def update_virtual_printer_settings(
     remote_interface_ip: str = None,
     tailscale_disabled: bool = None,
     archive_name_source: str = None,
+    experimental_p1_camera_fanout: bool = None,
     db: AsyncSession = Depends(get_db),
     _: User | None = RequirePermissionIfAuthEnabled(Permission.SETTINGS_UPDATE),
 ):
@@ -1349,6 +1352,7 @@ async def update_virtual_printer_settings(
     current_ts_disabled_raw = await get_setting(db, "virtual_printer_tailscale_disabled")
     # Default True (opt-in) when the setting has never been saved — matches the model default.
     current_ts_disabled = current_ts_disabled_raw == "true" if current_ts_disabled_raw else True
+    current_camera_fanout = await get_setting(db, "experimental_p1_camera_fanout") == "true"
 
     # Apply updates
     new_enabled = enabled if enabled is not None else current_enabled
@@ -1358,6 +1362,11 @@ async def update_virtual_printer_settings(
     new_target_id = target_printer_id if target_printer_id is not None else current_target_id
     new_remote_iface = remote_interface_ip if remote_interface_ip is not None else current_remote_iface
     new_ts_disabled = tailscale_disabled if tailscale_disabled is not None else current_ts_disabled
+    new_camera_fanout = (
+        experimental_p1_camera_fanout
+        if experimental_p1_camera_fanout is not None
+        else current_camera_fanout
+    )
 
     # Validate mode. Canonical wire values are `archive` / `review` / `queue`
     # / `proxy`; legacy `immediate` and `print_queue` are accepted as aliases
@@ -1450,6 +1459,12 @@ async def update_virtual_printer_settings(
         await set_setting(db, "virtual_printer_tailscale_disabled", "true" if tailscale_disabled else "false")
     if archive_name_source is not None:
         await set_setting(db, "virtual_printer_archive_name_source", archive_name_source)
+    if experimental_p1_camera_fanout is not None:
+        await set_setting(
+            db,
+            "experimental_p1_camera_fanout",
+            "true" if experimental_p1_camera_fanout else "false",
+        )
 
     # Propagate tailscale_disabled to the first VirtualPrinter row so sync_from_db() picks it up
     if tailscale_disabled is not None:
@@ -1465,6 +1480,7 @@ async def update_virtual_printer_settings(
 
     # Reconfigure virtual printer
     try:
+        virtual_printer_manager.set_chamber_camera_fanout_enabled(new_camera_fanout)
         await virtual_printer_manager.configure(
             enabled=new_enabled,
             access_code=new_access_code,

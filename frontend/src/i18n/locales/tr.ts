@@ -5155,6 +5155,10 @@ export default {
       metadata: 'Meta veri',
       filename: 'Dosya adı',
     },
+    cameraFanout: {
+      title: 'Deneysel P1/A1 kamera dağıtımı',
+      description: 'Fiziksel yazıcıya ait tek bir port 6000 kamera bağlantısını Bambuddy ve dilimleyici istemcileri arasında paylaşır. Yalnızca P1/P1S/A1 hazne kameraları için geçerlidir; RTSP kameraları değişmez. Kapatıldığında şeffaf proxy geri yüklenir.',
+    },
     caCert: {
       title: 'Dilimleyici sertifikası',
       description: "Sanal yazıcılar Bambuddy CA tarafından imzalanmış bir TLS sertifikası kullanır. Bağlantıyı kabul etmesi için bu CA sertifikasını dilimleyicinizin güven deposuna bir kez içe aktarın — komut satırından kopyalamaya gerek yok.",

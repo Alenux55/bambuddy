@@ -5237,6 +5237,10 @@ export default {
       metadata: 'Metadati',
       filename: 'Nome file',
     },
+    cameraFanout: {
+      title: 'Distribuzione sperimentale della fotocamera P1/A1',
+      description: 'Condivide una sola connessione fisica alla fotocamera sulla porta 6000 tra Bambuddy e i client dello slicer. Si applica solo alle fotocamere P1/P1S/A1; le fotocamere RTSP non cambiano. La disattivazione ripristina il proxy trasparente.',
+    },
     caCert: {
       title: 'Certificato dello slicer',
       description: 'Le stampanti virtuali usano un certificato TLS firmato dalla CA di Bambuddy. Importa questo certificato CA nell\'archivio attendibile del tuo slicer una sola volta affinché accetti la connessione — senza doverlo copiare dalla riga di comando.',

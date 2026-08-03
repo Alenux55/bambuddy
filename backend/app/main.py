@@ -7384,6 +7384,9 @@ async def lifespan(app: FastAPI):
     virtual_printer_manager.set_session_factory(async_session)
     virtual_printer_manager.set_printer_manager(printer_manager)
     try:
+        async with async_session() as db:
+            camera_fanout_raw = await settings_routes.get_setting(db, "experimental_p1_camera_fanout")
+        virtual_printer_manager.set_chamber_camera_fanout_enabled(camera_fanout_raw == "true")
         await virtual_printer_manager.sync_from_db()
         logging.info("Virtual printer manager synced from database")
     except Exception as e:

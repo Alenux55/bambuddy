@@ -5179,6 +5179,10 @@ export default {
       metadata: '元資料',
       filename: '檔名',
     },
+    cameraFanout: {
+      title: '實驗性 P1/A1 攝影機分流',
+      description: '讓 Bambuddy 和切片軟體用戶端共用與實體印表機之間的單一 6000 連接埠攝影機連線。僅適用於 P1/P1S/A1 機艙攝影機；RTSP 攝影機不受影響。關閉後將恢復透明代理。',
+    },
     caCert: {
       title: '切片軟體憑證',
       description: '虛擬印表機使用由 Bambuddy CA 簽發的 TLS 憑證。將此 CA 憑證匯入切片軟體的信任庫一次，切片軟體即可接受連線 — 無需再透過命令列取得。',

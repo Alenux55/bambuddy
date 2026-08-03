@@ -27,6 +27,7 @@ class TestVirtualPrinterSettingsAPI:
         assert "enabled" in result
         assert "access_code_set" in result
         assert "mode" in result
+        assert result["experimental_p1_camera_fanout"] is False
         assert "status" in result
 
     @pytest.mark.asyncio
@@ -58,6 +59,27 @@ class TestVirtualPrinterSettingsAPI:
         assert response.status_code == 200
         result = response.json()
         assert result["mode"] == "review"
+
+    @pytest.mark.asyncio
+    @pytest.mark.integration
+    async def test_update_experimental_p1_camera_fanout(self, async_client: AsyncClient):
+        """The experimental switch is persisted and applied before resync."""
+        with patch("backend.app.services.virtual_printer.virtual_printer_manager") as mock_manager:
+            mock_manager.configure = AsyncMock()
+            mock_manager.get_status = MagicMock(return_value={})
+
+            response = await async_client.put(
+                "/api/v1/settings/virtual-printer?experimental_p1_camera_fanout=true"
+            )
+
+            assert response.status_code == 200
+            assert response.json()["experimental_p1_camera_fanout"] is True
+            mock_manager.set_chamber_camera_fanout_enabled.assert_called_once_with(True)
+            mock_manager.configure.assert_awaited_once()
+
+        response = await async_client.get("/api/v1/settings/virtual-printer")
+        assert response.status_code == 200
+        assert response.json()["experimental_p1_camera_fanout"] is True
 
     @pytest.mark.asyncio
     @pytest.mark.integration

@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Loader2, Plus, Printer, ExternalLink, AlertTriangle, Info, FileText, ShieldCheck, Copy, Check, Download } from 'lucide-react';
+import { Loader2, Plus, Printer, ExternalLink, AlertTriangle, Info, FileText, ShieldCheck, Copy, Check, Download, Video } from 'lucide-react';
 import { multiVirtualPrinterApi, virtualPrinterApi } from '../api/client';
 import { Card, CardContent } from './Card';
 import { Button } from './Button';
@@ -40,7 +40,21 @@ export function VirtualPrinterList() {
     },
   });
 
+  const cameraFanoutMutation = useMutation({
+    mutationFn: (enabled: boolean) =>
+      virtualPrinterApi.updateSettings({ experimental_p1_camera_fanout: enabled }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['virtual-printer-settings'] });
+      queryClient.invalidateQueries({ queryKey: ['virtual-printers'] });
+      showToast(t('virtualPrinter.toast.updated'));
+    },
+    onError: (error: Error) => {
+      showToast(error.message || t('virtualPrinter.toast.failedToUpdate'), 'error');
+    },
+  });
+
   const useFilename = globalSettings?.archive_name_source === 'filename';
+  const cameraFanoutEnabled = globalSettings?.experimental_p1_camera_fanout ?? false;
 
   // Shared CA certificate — the slicer imports it once to trust every VP's
   // TLS connection. Generated on demand by the backend, never changes.
@@ -199,6 +213,38 @@ export function VirtualPrinterList() {
                 </div>
                 <p className="text-xs text-bambu-gray mt-1">
                   {t('virtualPrinter.archiveNameSource.description')}
+                </p>
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+
+        {/* Experimental native chamber-camera fan-out */}
+        <Card className="lg:col-span-2">
+          <CardContent className="py-3 px-4">
+            <div className="flex items-start gap-3">
+              <Video className="w-4 h-4 text-bambu-green flex-shrink-0 mt-1" />
+              <div className="flex-1 min-w-0">
+                <div className="flex items-center justify-between gap-3">
+                  <p className="text-sm text-white font-medium">
+                    {t('virtualPrinter.cameraFanout.title')}
+                  </p>
+                  <div className="flex items-center gap-2 flex-shrink-0">
+                    <span className={`text-xs ${cameraFanoutEnabled ? 'text-bambu-gray' : 'text-white'}`}>
+                      {t('common.off')}
+                    </span>
+                    <Toggle
+                      checked={cameraFanoutEnabled}
+                      onChange={(checked) => cameraFanoutMutation.mutate(checked)}
+                      disabled={cameraFanoutMutation.isPending}
+                    />
+                    <span className={`text-xs ${cameraFanoutEnabled ? 'text-white' : 'text-bambu-gray'}`}>
+                      {t('common.on')}
+                    </span>
+                  </div>
+                </div>
+                <p className="text-xs text-bambu-gray mt-1">
+                  {t('virtualPrinter.cameraFanout.description')}
                 </p>
               </div>
             </div>

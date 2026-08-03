@@ -3336,6 +3336,58 @@ class TestVirtualPrinterManager:
             mock_remove.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_sync_from_db_restarts_server_instance_on_camera_fanout_change(self, manager, tmp_path):
+        """A running server-mode VP must adopt a changed camera implementation."""
+        from backend.app.services.virtual_printer.manager import VirtualPrinterInstance
+
+        inst = VirtualPrinterInstance(
+            vp_id=1,
+            name="TestVP",
+            mode="archive",
+            model="C11",
+            access_code="12345678",
+            serial_suffix="391800001",
+            chamber_camera_fanout_enabled=False,
+            base_dir=tmp_path,
+        )
+        manager._instances[1] = inst
+        manager.set_chamber_camera_fanout_enabled(True)
+        self._setup_sync_mocks(manager, [self._make_db_vp()], tmp_path)
+
+        with (
+            patch.object(manager, "remove_instance", new_callable=AsyncMock) as mock_remove,
+            patch("backend.app.services.virtual_printer.manager.VirtualPrinterInstance") as mock_instance,
+        ):
+            mock_instance.return_value.start_server = AsyncMock()
+            await manager.sync_from_db()
+
+        mock_remove.assert_awaited_once_with(1)
+
+    @pytest.mark.asyncio
+    async def test_sync_from_db_does_not_restart_proxy_instance_for_camera_fanout(self, manager, tmp_path):
+        """Proxy-mode VPs do not own the server-mode chamber-camera listener."""
+        from backend.app.services.virtual_printer.manager import VirtualPrinterInstance
+
+        inst = VirtualPrinterInstance(
+            vp_id=1,
+            name="TestVP",
+            mode="proxy",
+            model="C11",
+            access_code="12345678",
+            serial_suffix="391800001",
+            base_dir=tmp_path,
+        )
+        manager._instances[1] = inst
+        manager.set_chamber_camera_fanout_enabled(True)
+        db_vp = self._make_db_vp(mode="proxy")
+        self._setup_sync_mocks(manager, [db_vp], tmp_path)
+
+        with patch.object(manager, "remove_instance", new_callable=AsyncMock) as mock_remove:
+            await manager.sync_from_db()
+
+        mock_remove.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_sync_from_db_restarts_on_bind_ip_change(self, manager, tmp_path):
         """Verify sync_from_db restarts VP when bind_ip changes."""
         from backend.app.services.virtual_printer.manager import VirtualPrinterInstance

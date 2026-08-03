@@ -7228,6 +7228,7 @@ export interface VirtualPrinterSettings {
   remote_interface_ip: string | null;  // For SSDP proxy across networks
   tailscale_disabled: boolean;
   archive_name_source: 'metadata' | 'filename';  // Source for archive's display name
+  experimental_p1_camera_fanout: boolean;
   status: VirtualPrinterStatus;
 }
 
@@ -7277,6 +7278,7 @@ export const virtualPrinterApi = {
     remote_interface_ip?: string;
     tailscale_disabled?: boolean;
     archive_name_source?: 'metadata' | 'filename';
+    experimental_p1_camera_fanout?: boolean;
   }) => {
     const params = new URLSearchParams();
     if (data.enabled !== undefined) params.set('enabled', String(data.enabled));
@@ -7287,6 +7289,7 @@ export const virtualPrinterApi = {
     if (data.remote_interface_ip !== undefined) params.set('remote_interface_ip', data.remote_interface_ip);
     if (data.tailscale_disabled !== undefined) params.set('tailscale_disabled', String(data.tailscale_disabled));
     if (data.archive_name_source !== undefined) params.set('archive_name_source', data.archive_name_source);
+    if (data.experimental_p1_camera_fanout !== undefined) params.set('experimental_p1_camera_fanout', String(data.experimental_p1_camera_fanout));
 
     return request<VirtualPrinterSettings>(`/settings/virtual-printer?${params.toString()}`, {
       method: 'PUT',

@@ -5234,6 +5234,10 @@ export default {
       metadata: 'Metadata',
       filename: 'Filename',
     },
+    cameraFanout: {
+      title: 'Experimental P1/A1 camera fan-out',
+      description: 'Share one physical port-6000 camera connection between Bambuddy and slicer clients. This applies only to P1/P1S/A1 chamber cameras; RTSP cameras are unchanged. Turning it off restores the transparent proxy.',
+    },
     caCert: {
       title: 'Slicer certificate',
       description: 'Virtual printers use a TLS certificate signed by the Bambuddy CA. Import this CA certificate into your slicer\'s trust store once so it accepts the connection — no need to copy it from the command line.',

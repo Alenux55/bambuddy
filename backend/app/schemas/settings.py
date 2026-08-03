@@ -186,6 +186,10 @@ class AppSettings(BaseModel):
         default="metadata",
         description="Source for the archive's display name on virtual-printer uploads: 'metadata' uses the 3MF's embedded print_name (default, matches Bambu's behavior), 'filename' uses the filename Bambu Studio sent over FTP (lets users rename via the slicer's 'send to printer' dialog).",
     )
+    experimental_p1_camera_fanout: bool = Field(
+        default=False,
+        description="Share one P1/A1 port-6000 camera connection across Bambuddy and virtual-printer clients",
+    )
 
     # Dark mode theme settings
     dark_style: str = Field(default="vibrant", description="Dark mode style: classic, glow, vibrant")
@@ -569,6 +573,7 @@ class AppSettingsUpdate(BaseModel):
     virtual_printer_access_code: str | None = None
     virtual_printer_mode: str | None = None
     virtual_printer_archive_name_source: str | None = None
+    experimental_p1_camera_fanout: bool | None = None
     dark_style: str | None = None
     dark_background: str | None = None
     dark_accent: str | None = None

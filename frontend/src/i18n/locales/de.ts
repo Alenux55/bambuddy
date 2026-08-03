@@ -5190,6 +5190,10 @@ export default {
       metadata: 'Metadaten',
       filename: 'Dateiname',
     },
+    cameraFanout: {
+      title: 'Experimentelle P1/A1-Kameraverteilung',
+      description: 'Teilt eine einzige physische Port-6000-Kameraverbindung zwischen Bambuddy und Slicer-Clients. Dies gilt nur für P1/P1S/A1-Kammerkameras; RTSP-Kameras bleiben unverändert. Ausschalten stellt den transparenten Proxy wieder her.',
+    },
     caCert: {
       title: 'Slicer-Zertifikat',
       description: 'Virtuelle Drucker verwenden ein TLS-Zertifikat, das von der Bambuddy-CA signiert ist. Importieren Sie dieses CA-Zertifikat einmalig in den Vertrauensspeicher Ihres Slicers, damit er die Verbindung akzeptiert — kein Abrufen über die Kommandozeile mehr nötig.',

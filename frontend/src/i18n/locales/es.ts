@@ -5199,6 +5199,10 @@ export default {
       metadata: 'Metadatos',
       filename: 'Nombre de archivo',
     },
+    cameraFanout: {
+      title: 'Distribución experimental de cámara P1/A1',
+      description: 'Comparte una única conexión física de cámara por el puerto 6000 entre Bambuddy y los clientes del laminador. Solo se aplica a las cámaras de cámara P1/P1S/A1; las cámaras RTSP no cambian. Al desactivarlo se restaura el proxy transparente.',
+    },
     caCert: {
       title: 'Certificado del laminador',
       description: 'Las impresoras virtuales usan un certificado TLS firmado por la CA de Bambuddy. Importe este certificado de CA en el almacén de confianza de su laminador una sola vez para que acepte la conexión — sin necesidad de copiarlo desde la línea de comandos.',

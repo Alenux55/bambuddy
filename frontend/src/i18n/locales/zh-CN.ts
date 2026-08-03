@@ -5179,6 +5179,10 @@ export default {
       metadata: '元数据',
       filename: '文件名',
     },
+    cameraFanout: {
+      title: '实验性 P1/A1 摄像头分流',
+      description: '让 Bambuddy 和切片软件客户端共享与实体打印机之间的单个 6000 端口摄像头连接。仅适用于 P1/P1S/A1 腔室摄像头；RTSP 摄像头不受影响。关闭后将恢复透明代理。',
+    },
     caCert: {
       title: '切片软件证书',
       description: '虚拟打印机使用由 Bambuddy CA 签发的 TLS 证书。将此 CA 证书导入切片软件的信任库一次，切片软件即可接受连接 — 无需再通过命令行获取。',

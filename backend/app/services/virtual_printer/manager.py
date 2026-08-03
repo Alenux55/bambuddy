@@ -1779,7 +1779,10 @@ class VirtualPrinterManager:
                 or instance.queue_force_color_match != vp.queue_force_color_match
                 or instance.save_ams_mapping != vp.save_ams_mapping
                 or instance.gcode_injection != vp.gcode_injection
-                or instance.chamber_camera_fanout_enabled != self._chamber_camera_fanout_enabled
+                or (
+                    not instance.is_proxy
+                    and instance.chamber_camera_fanout_enabled != self._chamber_camera_fanout_enabled
+                )
                 or proxy_target_changed
             )
 

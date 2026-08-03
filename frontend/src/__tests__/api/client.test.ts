@@ -5,7 +5,7 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { http, HttpResponse } from 'msw';
 import { setupServer } from 'msw/node';
-import { setAuthToken, getAuthToken, api, setStreamToken } from '../../api/client';
+import { setAuthToken, getAuthToken, api, setStreamToken, virtualPrinterApi } from '../../api/client';
 
 // Mock sessionStorage (H-5: tokens are stored in sessionStorage, not localStorage)
 const sessionStorageMock = {
@@ -244,6 +244,22 @@ describe('API Client Auth Header', () => {
     // Generic 401s might be timing issues, not real expiries — must NOT redirect.
     expect(listener).not.toHaveBeenCalled();
     window.removeEventListener('auth:expired', listener);
+  });
+});
+
+describe('Virtual Printer Settings', () => {
+  it('serializes the experimental camera fan-out setting', async () => {
+    let capturedUrl = '';
+    server.use(
+      http.put('/api/v1/settings/virtual-printer', ({ request }) => {
+        capturedUrl = request.url;
+        return HttpResponse.json({});
+      })
+    );
+
+    await virtualPrinterApi.updateSettings({ experimental_p1_camera_fanout: true });
+
+    expect(new URL(capturedUrl).searchParams.get('experimental_p1_camera_fanout')).toBe('true');
   });
 });
 
