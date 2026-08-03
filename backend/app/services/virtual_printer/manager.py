@@ -22,6 +22,7 @@ from backend.app.models.virtual_printer import (
 )
 from backend.app.services.virtual_printer.bind_server import BindServer
 from backend.app.services.virtual_printer.certificate import CertificateService
+from backend.app.services.virtual_printer.chamber_camera_server import ChamberCameraFanoutServer
 from backend.app.services.virtual_printer.ftp_server import VirtualPrinterFTPServer, compute_passive_port_slice
 from backend.app.services.virtual_printer.mqtt_bridge import MQTTBridge
 from backend.app.services.virtual_printer.mqtt_server import SimpleMQTTServer
@@ -241,6 +242,7 @@ class VirtualPrinterInstance:
         bind_ip: str = "",
         remote_interface_ip: str = "",
         tailscale_disabled: bool = True,
+        chamber_camera_fanout_enabled: bool = False,
         base_dir: Path,
         session_factory: Callable | None = None,
         printer_manager: "PrinterManager | None" = None,
@@ -265,6 +267,7 @@ class VirtualPrinterInstance:
         self.bind_ip = bind_ip
         self.remote_interface_ip = remote_interface_ip
         self.tailscale_disabled = tailscale_disabled
+        self.chamber_camera_fanout_enabled = chamber_camera_fanout_enabled
         self._session_factory = session_factory
         self._printer_manager = printer_manager
 
@@ -316,6 +319,7 @@ class VirtualPrinterInstance:
         self._mqtt: SimpleMQTTServer | None = None
         self._mqtt_bridge: MQTTBridge | None = None
         self._rtsp_proxy: TCPProxy | None = None
+        self._chamber_camera_server: ChamberCameraFanoutServer | None = None
         self._bind: BindServer | None = None
         self._ssdp: VirtualPrinterSSDPServer | None = None
         self._ssdp_proxy: SSDPProxy | None = None
@@ -1375,19 +1379,34 @@ class VirtualPrinterInstance:
             target_ip = getattr(target_client, "ip_address", None) if target_client else None
             target_model = getattr(target_client, "model", None) if target_client else None
             if target_ip:
-                from backend.app.services.camera import get_camera_port
+                from backend.app.services.camera import get_camera_port, is_chamber_image_model
 
                 camera_port = get_camera_port(target_model)
-                self._rtsp_proxy = TCPProxy(
-                    name=f"Camera-{camera_port}",
-                    listen_port=camera_port,
-                    target_host=target_ip,
-                    target_port=camera_port,
-                    bind_address=bind_addr,
-                )
+                if self.chamber_camera_fanout_enabled and is_chamber_image_model(target_model):
+                    target_access_code = getattr(target_client, "access_code", None) or self.access_code
+                    self._chamber_camera_server = ChamberCameraFanoutServer(
+                        printer_id=self.target_printer_id,
+                        target_host=target_ip,
+                        target_access_code=target_access_code,
+                        access_code=self.access_code,
+                        cert_path=cert_path,
+                        key_path=key_path,
+                        listen_port=camera_port,
+                        bind_address=bind_addr,
+                    )
+                    camera_service = self._chamber_camera_server
+                else:
+                    self._rtsp_proxy = TCPProxy(
+                        name=f"Camera-{camera_port}",
+                        listen_port=camera_port,
+                        target_host=target_ip,
+                        target_port=camera_port,
+                        bind_address=bind_addr,
+                    )
+                    camera_service = self._rtsp_proxy
                 self._tasks.append(
                     asyncio.create_task(
-                        run_with_logging(self._rtsp_proxy.start(), f"Camera-{camera_port}"),
+                        run_with_logging(camera_service.start(), f"Camera-{camera_port}"),
                         name=f"vp_{self.id}_camera",
                     )
                 )
@@ -1440,6 +1459,8 @@ class VirtualPrinterInstance:
             ("Bind", self._bind.ready),
             ("SSDP", self._ssdp.ready),
         ]
+        if self._chamber_camera_server is not None:
+            ready_targets.append(("Camera-6000", self._chamber_camera_server.ready))
         try:
             await asyncio.wait_for(
                 asyncio.gather(*(e.wait() for _, e in ready_targets)),
@@ -1474,6 +1495,12 @@ class VirtualPrinterInstance:
             except Exception:
                 logger.exception("[VP %s] Camera proxy stop failed", self.name)
             self._rtsp_proxy = None
+        if self._chamber_camera_server:
+            try:
+                await self._chamber_camera_server.stop()
+            except Exception:
+                logger.exception("[VP %s] Chamber camera server stop failed", self.name)
+            self._chamber_camera_server = None
         if self._ftp:
             await self._ftp.stop()
             self._ftp = None
@@ -1608,6 +1635,9 @@ class VirtualPrinterManager:
         self._session_factory: Callable | None = None
         self._printer_manager: PrinterManager | None = None
         self._instances: dict[int, VirtualPrinterInstance] = {}
+        # Default-off experimental switch populated by the settings layer.
+        # Keeping it false preserves the transparent TCP proxy fallback.
+        self._chamber_camera_fanout_enabled = False
         # Serialize sync_from_db so concurrent PUT /vp/{id} calls can't
         # race the start/stop sequence and leave duplicate sub-services
         # bound to the same port. The lock is fine-grained enough that
@@ -1641,6 +1671,10 @@ class VirtualPrinterManager:
     def set_printer_manager(self, printer_manager: "PrinterManager") -> None:
         """Inject the global printer_manager so non-proxy VPs can mirror their target's MQTT stream."""
         self._printer_manager = printer_manager
+
+    def set_chamber_camera_fanout_enabled(self, enabled: bool) -> None:
+        """Select native port-6000 fan-out for subsequently synced VPs."""
+        self._chamber_camera_fanout_enabled = enabled
 
     def get_ca_certificate_info(self) -> dict:
         """Return the shared virtual-printer CA certificate for slicer-trust import.
@@ -1745,6 +1779,7 @@ class VirtualPrinterManager:
                 or instance.queue_force_color_match != vp.queue_force_color_match
                 or instance.save_ams_mapping != vp.save_ams_mapping
                 or instance.gcode_injection != vp.gcode_injection
+                or instance.chamber_camera_fanout_enabled != self._chamber_camera_fanout_enabled
                 or proxy_target_changed
             )
 
@@ -1806,6 +1841,7 @@ class VirtualPrinterManager:
                     base_dir=self._base_dir,
                     session_factory=self._session_factory,
                     printer_manager=self._printer_manager,
+                    chamber_camera_fanout_enabled=self._chamber_camera_fanout_enabled,
                 )
                 self._instances[vp.id] = instance
                 await instance.start_server()

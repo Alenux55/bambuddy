@@ -4190,11 +4190,12 @@ class TestVirtualPrinterCameraPassthrough:
     @staticmethod
     def _patch_start_server(monkeypatch):
         """Patch every non-camera constructor start_server touches so the
-        test only exercises the camera-port branch. Returns the list that
-        ``TCPProxy`` calls get captured into."""
+        test only exercises the camera-port branch. Returns captured calls for
+        the transparent proxy and native chamber server."""
         from backend.app.services.virtual_printer import manager as vp_manager
 
         tcp_calls: list[dict] = []
+        chamber_calls: list[dict] = []
 
         class FakeTCPProxy:
             def __init__(self, **kwargs):
@@ -4209,6 +4210,21 @@ class TestVirtualPrinterCameraPassthrough:
 
         # Camera pass-through is the only TCPProxy start_server constructs.
         monkeypatch.setattr(vp_manager, "TCPProxy", FakeTCPProxy)
+
+        class FakeChamberCameraServer:
+            def __init__(self, **kwargs):
+                chamber_calls.append(kwargs)
+                self.kwargs = kwargs
+                self.ready = asyncio.Event()
+                self.ready.set()
+
+            async def start(self):
+                return None
+
+            async def stop(self):
+                return None
+
+        monkeypatch.setattr(vp_manager, "ChamberCameraFanoutServer", FakeChamberCameraServer)
 
         # No-op every other service constructor + resolve_cert_and_advertise.
         # start_server() awaits `.ready.wait()` on FTP/MQTT/Bind/SSDP after
@@ -4239,7 +4255,7 @@ class TestVirtualPrinterCameraPassthrough:
         ):
             monkeypatch.setattr(vp_manager, name, _service_factory())
 
-        return tcp_calls
+        return tcp_calls, chamber_calls
 
     async def _run_start_server(
         self,
@@ -4248,10 +4264,11 @@ class TestVirtualPrinterCameraPassthrough:
         *,
         target_model: str,
         target_ip: str = "192.168.1.100",
-    ) -> list[dict]:
+        fanout_enabled: bool = False,
+    ) -> tuple[list[dict], list[dict]]:
         from backend.app.services.virtual_printer.manager import VirtualPrinterInstance
 
-        tcp_calls = self._patch_start_server(monkeypatch)
+        tcp_calls, chamber_calls = self._patch_start_server(monkeypatch)
 
         instance = VirtualPrinterInstance(
             vp_id=99,
@@ -4261,6 +4278,7 @@ class TestVirtualPrinterCameraPassthrough:
             access_code="12345678",
             serial_suffix="391800099",
             target_printer_id=7,
+            chamber_camera_fanout_enabled=fanout_enabled,
             base_dir=tmp_path,
         )
 
@@ -4268,6 +4286,7 @@ class TestVirtualPrinterCameraPassthrough:
         client = MagicMock()
         client.ip_address = target_ip
         client.model = target_model
+        client.access_code = "physical-code"
         printer_manager = MagicMock()
         printer_manager.get_client.return_value = client
         instance._printer_manager = printer_manager
@@ -4287,11 +4306,11 @@ class TestVirtualPrinterCameraPassthrough:
                 task.cancel()
             await asyncio.gather(*instance._tasks, return_exceptions=True)
 
-        return tcp_calls
+        return tcp_calls, chamber_calls
 
     @pytest.mark.asyncio
     async def test_rtsp_model_p2s_opens_port_322(self, tmp_path, monkeypatch):
-        calls = await self._run_start_server(tmp_path, monkeypatch, target_model="P2S")
+        calls, _chamber_calls = await self._run_start_server(tmp_path, monkeypatch, target_model="P2S")
         assert any(c["listen_port"] == 322 and c["target_port"] == 322 for c in calls), (
             f"Expected 322 pass-through for RTSP model P2S, got {calls}"
         )
@@ -4299,7 +4318,7 @@ class TestVirtualPrinterCameraPassthrough:
     @pytest.mark.asyncio
     async def test_chamber_image_model_p1s_opens_port_6000(self, tmp_path, monkeypatch):
         """#1868 regression guard: P1S target must expose 6000, not 322."""
-        calls = await self._run_start_server(tmp_path, monkeypatch, target_model="P1S")
+        calls, _chamber_calls = await self._run_start_server(tmp_path, monkeypatch, target_model="P1S")
         assert any(c["listen_port"] == 6000 and c["target_port"] == 6000 for c in calls), (
             f"Expected 6000 pass-through for chamber-image model P1S (#1868), got {calls}"
         )
@@ -4307,13 +4326,70 @@ class TestVirtualPrinterCameraPassthrough:
 
     @pytest.mark.asyncio
     async def test_chamber_image_model_a1_opens_port_6000(self, tmp_path, monkeypatch):
-        calls = await self._run_start_server(tmp_path, monkeypatch, target_model="A1")
+        calls, _chamber_calls = await self._run_start_server(tmp_path, monkeypatch, target_model="A1")
         assert any(c["listen_port"] == 6000 and c["target_port"] == 6000 for c in calls)
 
     @pytest.mark.asyncio
     async def test_rtsp_model_x1c_opens_port_322(self, tmp_path, monkeypatch):
-        calls = await self._run_start_server(tmp_path, monkeypatch, target_model="X1C")
+        calls, _chamber_calls = await self._run_start_server(tmp_path, monkeypatch, target_model="X1C")
         assert any(c["listen_port"] == 322 and c["target_port"] == 322 for c in calls)
+
+    @pytest.mark.asyncio
+    async def test_enabled_p1s_uses_native_fanout_server(self, tmp_path, monkeypatch):
+        tcp_calls, chamber_calls = await self._run_start_server(
+            tmp_path,
+            monkeypatch,
+            target_model="P1S",
+            fanout_enabled=True,
+        )
+
+        assert not any(c["listen_port"] == 6000 for c in tcp_calls)
+        assert chamber_calls == [
+            {
+                "printer_id": 7,
+                "target_host": "192.168.1.100",
+                "target_access_code": "physical-code",
+                "access_code": "12345678",
+                "cert_path": Path("/tmp/cert.pem"),  # nosec B108
+                "key_path": Path("/tmp/key.pem"),  # nosec B108
+                "listen_port": 6000,
+                "bind_address": "0.0.0.0",
+            }
+        ]
+
+    @pytest.mark.asyncio
+    async def test_enabled_rtsp_model_still_uses_transparent_port_322(self, tmp_path, monkeypatch):
+        tcp_calls, chamber_calls = await self._run_start_server(
+            tmp_path,
+            monkeypatch,
+            target_model="P2S",
+            fanout_enabled=True,
+        )
+
+        assert any(c["listen_port"] == 322 and c["target_port"] == 322 for c in tcp_calls)
+        assert chamber_calls == []
+
+    @pytest.mark.asyncio
+    async def test_stop_server_stops_native_chamber_listener(self, tmp_path):
+        from backend.app.services.virtual_printer.manager import VirtualPrinterInstance
+
+        instance = VirtualPrinterInstance(
+            vp_id=99,
+            name="CamTest",
+            mode="archive",
+            model="BL-P001",
+            access_code="12345678",
+            serial_suffix="391800099",
+            base_dir=tmp_path,
+        )
+        chamber_server = MagicMock()
+        chamber_server.stop = AsyncMock()
+        instance._chamber_camera_server = chamber_server
+
+        await instance.stop_server()
+
+        chamber_server.stop.assert_awaited_once()
+        assert instance._chamber_camera_server is None
 
 
 class TestVirtualPrinterInstanceProxyMode:
