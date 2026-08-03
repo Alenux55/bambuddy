@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from backend.app.api.routes import camera as camera_routes
 from backend.app.services.camera import _create_chamber_auth_payload, validate_chamber_auth_payload
 from backend.app.services.chamber_camera_hub import ChamberCameraHubRegistry, NativeChamberFrame
 from backend.app.services.virtual_printer import chamber_camera_server as server_module
@@ -114,6 +115,59 @@ async def test_two_tls_clients_receive_native_packets_from_one_source(ftp_certs,
         assert first == second == frame.packet
         assert connections == 1
     finally:
+        await stop_server(server, task, (writer1, writer2))
+
+
+async def test_web_and_two_tls_clients_share_one_upstream(ftp_certs, monkeypatch):
+    """All chamber-camera consumers share one physical port-6000 source."""
+    registry = ChamberCameraHubRegistry()
+    release = asyncio.Event()
+    connections = 0
+    frame = native_frame(b"web-and-slicers")
+
+    async def source(_host, _code, stop_event):
+        nonlocal connections
+        connections += 1
+        await release.wait()
+        yield frame
+        await stop_event.wait()
+
+    monkeypatch.setattr(camera_routes, "chamber_camera_hubs", registry)
+    monkeypatch.setattr(camera_routes, "generate_native_chamber_frames", source)
+    monkeypatch.setattr(server_module, "generate_native_chamber_frames", source)
+
+    server, task = await start_server(ftp_certs, registry)
+    web_hub, web_queue = await camera_routes._subscribe_chamber_camera(
+        PRINTER_ID,
+        "192.0.2.10",
+        "physical",
+    )
+    reader1, writer1 = await asyncio.open_connection(
+        "127.0.0.1", server.bound_port, ssl=client_ssl_context()
+    )
+    reader2, writer2 = await asyncio.open_connection(
+        "127.0.0.1", server.bound_port, ssl=client_ssl_context()
+    )
+    try:
+        writer1.write(_create_chamber_auth_payload(ACCESS_CODE))
+        writer2.write(_create_chamber_auth_payload(ACCESS_CODE))
+        await writer1.drain()
+        await writer2.drain()
+        await wait_until(lambda: web_hub.subscriber_count == 3)
+
+        release.set()
+        web_frame, first, second = await asyncio.gather(
+            web_queue.get(),
+            reader1.readexactly(len(frame.packet)),
+            reader2.readexactly(len(frame.packet)),
+        )
+
+        assert web_frame == frame
+        assert first == second == frame.packet
+        assert camera_routes.live_frame_for_capture(PRINTER_ID) == (True, frame.jpeg)
+        assert connections == 1
+    finally:
+        await web_hub.unsubscribe(web_queue)
         await stop_server(server, task, (writer1, writer2))
 
 
