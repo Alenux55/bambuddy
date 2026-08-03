@@ -3,6 +3,7 @@
 Tests the full request/response cycle for /api/v1/printers/{id}/camera/ endpoints.
 """
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -349,6 +350,35 @@ class TestCameraAPI:
         assert response.status_code == 200
         assert response.content == fake_jpeg
         # The fresh-capture path must NOT have been taken — that's the whole point.
+        mock_capture.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.integration
+    async def test_chamber_snapshot_uses_shared_raw_hub(self, async_client: AsyncClient, printer_factory):
+        """A P1/A1 snapshot subscribes to the hub instead of opening its own socket."""
+        from backend.app.services.chamber_camera_hub import NativeChamberFrame
+
+        printer = await printer_factory(model="P1S")
+        jpeg = b"\xff\xd8shared-hub\xff\xd9"
+        frame = NativeChamberFrame(header=len(jpeg).to_bytes(4, "little") + bytes(12), jpeg=jpeg)
+        queue: asyncio.Queue[NativeChamberFrame] = asyncio.Queue()
+        queue.put_nowait(frame)
+        hub = MagicMock()
+        hub.unsubscribe = AsyncMock(return_value=0)
+
+        with (
+            patch(
+                "backend.app.api.routes.camera._subscribe_chamber_camera",
+                new_callable=AsyncMock,
+                return_value=(hub, queue),
+            ),
+            patch("backend.app.api.routes.camera.capture_camera_frame", new_callable=AsyncMock) as mock_capture,
+        ):
+            response = await async_client.get(f"/api/v1/printers/{printer.id}/camera/snapshot")
+
+        assert response.status_code == 200
+        assert response.content == jpeg
+        hub.unsubscribe.assert_awaited_once_with(queue)
         mock_capture.assert_not_called()
 
     @pytest.mark.asyncio

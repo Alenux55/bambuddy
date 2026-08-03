@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
@@ -30,6 +30,7 @@ from backend.app.services.camera import (
     capture_camera_frame,
     create_tls_proxy,
     generate_chamber_image_stream,
+    generate_native_chamber_frames,
     get_camera_port,
     get_ffmpeg_path,
     is_chamber_image_model,
@@ -45,6 +46,7 @@ from backend.app.services.camera_fanout import (
     shutdown_broadcaster,
 )
 from backend.app.services.camera_profiles import get_camera_profile
+from backend.app.services.chamber_camera_hub import ChamberCameraHub, NativeChamberFrame, chamber_camera_hubs
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/printers", tags=["camera"])
@@ -113,6 +115,9 @@ def get_buffered_frame(printer_id: int) -> bytes | None:
 
     Returns the JPEG frame data if available, or None if no active stream.
     """
+    hub = chamber_camera_hubs.get(printer_id)
+    if hub is not None and hub.latest_frame is not None:
+        return hub.latest_frame.jpeg
     return _last_frames.get(printer_id)
 
 
@@ -130,8 +135,10 @@ def is_stream_active(printer_id: int) -> bool:
     returns None (the stream may be running but the first frame hasn't landed
     in the buffer yet, or the upstream is mid-reconnect).
     """
-    return any(k.startswith(f"{printer_id}-") for k in _active_streams) or any(
-        k.startswith(f"{printer_id}-") for k in _active_chamber_streams
+    return (
+        chamber_camera_hubs.get(printer_id) is not None
+        or any(k.startswith(f"{printer_id}-") for k in _active_streams)
+        or any(k.startswith(f"{printer_id}-") for k in _active_chamber_streams)
     )
 
 
@@ -153,7 +160,7 @@ def try_get_active_buffered_frame(printer_id: int) -> bytes | None:
     """
     if not is_stream_active(printer_id):
         return None
-    return _last_frames.get(printer_id)
+    return get_buffered_frame(printer_id)
 
 
 async def get_printer_or_404(printer_id: int, db: AsyncSession) -> Printer:
@@ -163,6 +170,74 @@ async def get_printer_or_404(printer_id: int, db: AsyncSession) -> Printer:
     if not printer:
         raise HTTPException(status_code=404, detail="Printer not found")
     return printer
+
+
+async def _subscribe_chamber_camera(
+    printer_id: int,
+    ip_address: str,
+    access_code: str,
+) -> tuple[ChamberCameraHub, asyncio.Queue[NativeChamberFrame]]:
+    """Subscribe to the one raw chamber-camera hub for a physical printer."""
+
+    def source_factory(stop_event: asyncio.Event):
+        return generate_native_chamber_frames(ip_address, access_code, stop_event)
+
+    hub = await chamber_camera_hubs.get_or_create(printer_id, source_factory)
+    try:
+        queue = await hub.subscribe()
+    except RuntimeError:
+        # The idle grace task may stop a hub between registry lookup and
+        # subscribe. Ask the registry for its successor and retry once.
+        hub = await chamber_camera_hubs.get_or_create(printer_id, source_factory)
+        queue = await hub.subscribe()
+    return hub, queue
+
+
+async def _iter_chamber_hub_mjpeg(
+    hub: ChamberCameraHub,
+    queue: asyncio.Queue[NativeChamberFrame],
+    *,
+    printer_id: int,
+    fps: int,
+    is_disconnected: Callable[[], Awaitable[bool]] | None = None,
+) -> AsyncGenerator[bytes, None]:
+    """Adapt raw shared chamber frames to one browser's MJPEG response."""
+    frame_interval = 1.0 / fps
+    last_frame_time = 0.0
+    try:
+        while True:
+            try:
+                frame = await asyncio.wait_for(queue.get(), timeout=1.0)
+            except TimeoutError:
+                if is_disconnected is not None and await is_disconnected():
+                    break
+                continue
+
+            _last_frames[printer_id] = frame.jpeg
+            _last_frame_times[printer_id] = time.time()
+
+            current_time = asyncio.get_running_loop().time()
+            if current_time - last_frame_time < frame_interval:
+                continue
+            last_frame_time = current_time
+
+            yield (
+                b"--frame\r\n"
+                b"Content-Type: image/jpeg\r\n"
+                b"Content-Length: " + str(len(frame.jpeg)).encode() + b"\r\n"
+                b"\r\n" + frame.jpeg + b"\r\n"
+            )
+            if is_disconnected is not None and await is_disconnected():
+                break
+    finally:
+        remaining = await hub.unsubscribe(queue)
+        logger.info("Chamber camera viewer detached from printer-%s (subscribers=%d)", printer_id, remaining)
+        if remaining == 0:
+            # The hub retains its own latest frame during the short reconnect
+            # grace period, so the route-level compatibility cache can go.
+            _last_frames.pop(printer_id, None)
+            _last_frame_times.pop(printer_id, None)
+            _stream_start_times.pop(printer_id, None)
 
 
 async def generate_chamber_mjpeg_stream(
@@ -296,7 +371,7 @@ def live_frame_for_capture(printer_id: int) -> tuple[bool, bytes | None]:
     """
     if not is_stream_active(printer_id):
         return False, None
-    return True, _last_frames.get(printer_id)
+    return True, get_buffered_frame(printer_id)
 
 
 def _release_printer_frame_state(printer_id: int | None) -> None:
@@ -1013,13 +1088,43 @@ async def camera_stream(
     else:
         fps = min(max(fps, 1), 30)
 
-    # Choose the appropriate stream generator based on model
+    # Chamber cameras publish raw native frames through the process-wide hub.
+    # MJPEG wrapping happens per browser at the edge, leaving those same raw
+    # frames available to snapshots and (later) native virtual-printer clients.
     if is_chamber_image_model(printer.model):
-        stream_generator = generate_chamber_mjpeg_stream
         logger.info("Using chamber image protocol for %s", printer.model)
-    else:
-        stream_generator = generate_rtsp_mjpeg_stream
-        logger.info("Using RTSP protocol for %s", printer.model)
+        _stream_start_times.setdefault(printer_id, time.time())
+        hub, queue = await _subscribe_chamber_camera(printer_id, printer.ip_address, printer.access_code)
+        logger.info(
+            "Chamber camera viewer attached to printer-%s (subscribers=%d)",
+            printer_id,
+            hub.subscriber_count,
+        )
+
+        async def _is_chamber_client_disconnected() -> bool:
+            try:
+                return await request.is_disconnected()
+            except Exception:
+                return True
+
+        return StreamingResponse(
+            _iter_chamber_hub_mjpeg(
+                hub,
+                queue,
+                printer_id=printer_id,
+                fps=fps,
+                is_disconnected=_is_chamber_client_disconnected,
+            ),
+            media_type="multipart/x-mixed-replace; boundary=frame",
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+                "Expires": "0",
+            },
+        )
+
+    stream_generator = generate_rtsp_mjpeg_stream
+    logger.info("Using RTSP protocol for %s", printer.model)
 
     # Track stream start time. Set only if absent so the value reflects when
     # the SHARED upstream first started streaming, not when each new viewer
@@ -1121,7 +1226,9 @@ async def stop_camera_stream(
     HTTP connection actually closes.
     """
     broadcaster_key = f"printer-{printer_id}"
-    remaining_subscribers = get_subscriber_count(broadcaster_key)
+    chamber_hub = chamber_camera_hubs.get(printer_id)
+    chamber_subscribers = chamber_hub.subscriber_count if chamber_hub is not None else 0
+    remaining_subscribers = get_subscriber_count(broadcaster_key) + chamber_subscribers
     if remaining_subscribers >= 1:
         logger.info(
             "Skipping force-shutdown for printer %s: %d subscriber(s) still attached; "
@@ -1132,6 +1239,10 @@ async def stop_camera_stream(
         return {"stopped": 0, "skipped": True}
 
     stopped = 0
+
+    if await chamber_camera_hubs.stop(printer_id):
+        stopped += 1
+        logger.info("Shut down chamber camera hub for printer %s", printer_id)
 
     # Tear down the fan-out broadcaster first (#1089). This cleanly notifies
     # all subscribed viewers and asks the upstream generator to stop
@@ -1244,6 +1355,27 @@ async def camera_snapshot(
     if buffered:
         return Response(
             content=buffered,
+            media_type="image/jpeg",
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Content-Disposition": f'inline; filename="snapshot_{printer_id}.jpg"',
+            },
+        )
+
+    if is_chamber_image_model(printer.model):
+        hub, queue = await _subscribe_chamber_camera(printer_id, printer.ip_address, printer.access_code)
+        try:
+            frame = await asyncio.wait_for(queue.get(), timeout=15.0)
+        except TimeoutError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Failed to capture camera frame. Ensure printer is on and camera is enabled.",
+            ) from exc
+        finally:
+            await hub.unsubscribe(queue)
+
+        return Response(
+            content=frame.jpeg,
             media_type="image/jpeg",
             headers={
                 "Cache-Control": "no-cache, no-store, must-revalidate",
@@ -1376,10 +1508,12 @@ async def camera_status(
 
     # Check chamber image streams
     if not has_active_stream:
-        for stream_id in _active_chamber_streams:
-            if stream_id.startswith(f"{printer_id}-"):
-                has_active_stream = True
-                break
+        has_active_stream = chamber_camera_hubs.get(printer_id) is not None
+        if not has_active_stream:
+            for stream_id in _active_chamber_streams:
+                if stream_id.startswith(f"{printer_id}-"):
+                    has_active_stream = True
+                    break
 
     # Get timing information
     current_time = time.time()
@@ -1398,7 +1532,7 @@ async def camera_status(
 
     return {
         "active": has_active_stream,
-        "has_frames": printer_id in _last_frames,
+        "has_frames": get_buffered_frame(printer_id) is not None,
         "seconds_since_frame": seconds_since_frame,
         "stream_uptime": stream_uptime,
         # Consider stalled if no frame for more than 10 seconds after stream started
