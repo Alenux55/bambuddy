@@ -7,6 +7,7 @@ Supports two camera protocols:
 
 import asyncio
 import functools
+import hmac
 import logging
 import os
 import shutil
@@ -28,6 +29,7 @@ JPEG_START = b"\xff\xd8"
 JPEG_END = b"\xff\xd9"
 CHAMBER_FRAME_HEADER_SIZE = 16
 MAX_CHAMBER_FRAME_SIZE = 10_000_000
+CHAMBER_AUTH_PAYLOAD_SIZE = 80
 
 # Cache the ffmpeg path after first lookup
 _ffmpeg_path: str | None = None
@@ -360,6 +362,13 @@ def _create_chamber_auth_payload(access_code: str) -> bytes:
         access_code_bytes.ljust(32, b"\x00"),  # Access code padded to 32 bytes
     )
     return payload
+
+
+def validate_chamber_auth_payload(payload: bytes, access_code: str) -> bool:
+    """Validate a native chamber-camera login packet in constant time."""
+    if len(payload) != CHAMBER_AUTH_PAYLOAD_SIZE:
+        return False
+    return hmac.compare_digest(payload, _create_chamber_auth_payload(access_code))
 
 
 def _create_ssl_context() -> ssl.SSLContext:
