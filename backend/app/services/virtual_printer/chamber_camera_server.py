@@ -173,7 +173,12 @@ class ChamberCameraFanoutServer:
 
                 frame = frame_task.result()
                 frame_task = None
-                writer.write(frame.packet)
+                # The physical chamber-camera server emits the 16-byte frame
+                # header separately from the JPEG payload.  Some clients (in
+                # particular ha-bambulab) rely on that TLS record boundary.
+                writer.write(frame.header)
+                await asyncio.wait_for(writer.drain(), timeout=self.write_timeout)
+                writer.write(frame.jpeg)
                 await asyncio.wait_for(writer.drain(), timeout=self.write_timeout)
         except (TimeoutError, asyncio.IncompleteReadError, ConnectionError, ssl.SSLError, OSError) as exc:
             logger.debug("Native chamber camera client %s disconnected: %s", peer, type(exc).__name__)

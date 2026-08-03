@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import socket
 import ssl
 import struct
 from pathlib import Path
@@ -116,6 +117,53 @@ async def test_two_tls_clients_receive_native_packets_from_one_source(ftp_certs,
         assert connections == 1
     finally:
         await stop_server(server, task, (writer1, writer2))
+
+
+async def test_tls_frame_header_is_delivered_separately_for_home_assistant(ftp_certs, monkeypatch):
+    """Match the physical printer's framing expected by ha-bambulab."""
+    registry = ChamberCameraHubRegistry()
+    release = asyncio.Event()
+    frame = native_frame(b"home-assistant")
+
+    async def source(_host, _code, stop_event):
+        await release.wait()
+        yield frame
+        await stop_event.wait()
+
+    def receive_like_home_assistant(port: int) -> tuple[bytes, bytes | None]:
+        context = client_ssl_context()
+        with (
+            socket.create_connection(("127.0.0.1", port), timeout=2) as sock,
+            context.wrap_socket(sock, server_hostname="127.0.0.1") as tls_sock,
+        ):
+            tls_sock.sendall(_create_chamber_auth_payload(ACCESS_CODE))
+            first_read = tls_sock.recv(4096)
+            if len(first_read) != 16:
+                return first_read, None
+
+            payload_size = int.from_bytes(first_read[:4], byteorder="little")
+            image = bytearray()
+            while len(image) < payload_size:
+                image.extend(tls_sock.recv(4096))
+            return first_read, bytes(image)
+
+    monkeypatch.setattr(server_module, "generate_native_chamber_frames", source)
+    server, task = await start_server(ftp_certs, registry)
+    client_task = asyncio.create_task(asyncio.to_thread(receive_like_home_assistant, server.bound_port))
+    try:
+        await wait_until(
+            lambda: registry.get(PRINTER_ID) is not None and registry.get(PRINTER_ID).subscriber_count == 1
+        )
+        release.set()
+        header, jpeg = await asyncio.wait_for(client_task, timeout=2)
+
+        assert header == frame.header
+        assert jpeg == frame.jpeg
+    finally:
+        if not client_task.done():
+            client_task.cancel()
+        await asyncio.gather(client_task, return_exceptions=True)
+        await stop_server(server, task)
 
 
 async def test_web_and_two_tls_clients_share_one_upstream(ftp_certs, monkeypatch):
@@ -289,10 +337,10 @@ async def test_blocked_client_does_not_delay_other_client(monkeypatch, tmp_path)
         )
         release.set()
         await asyncio.wait_for(produced.wait(), timeout=1)
-        await wait_until(lambda: healthy_writer.packets and healthy_writer.packets[-1] == frames[-1].packet)
+        await wait_until(lambda: healthy_writer.packets[-2:] == [frames[-1].header, frames[-1].jpeg])
 
         assert slow_writer.packets
-        assert healthy_writer.packets[-1] == frames[-1].packet
+        assert healthy_writer.packets[-2:] == [frames[-1].header, frames[-1].jpeg]
     finally:
         slow_task.cancel()
         healthy_task.cancel()
