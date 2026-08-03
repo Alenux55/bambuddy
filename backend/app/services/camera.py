@@ -14,16 +14,20 @@ import ssl
 import struct
 import subprocess
 import uuid
+from collections.abc import AsyncGenerator
 from datetime import datetime
 from pathlib import Path
 
 from backend.app.core.logging_filters import redact_url_credentials
+from backend.app.services.chamber_camera_hub import NativeChamberFrame
 
 logger = logging.getLogger(__name__)
 
 # JPEG markers
 JPEG_START = b"\xff\xd8"
 JPEG_END = b"\xff\xd9"
+CHAMBER_FRAME_HEADER_SIZE = 16
+MAX_CHAMBER_FRAME_SIZE = 10_000_000
 
 # Cache the ffmpeg path after first lookup
 _ffmpeg_path: str | None = None
@@ -401,36 +405,11 @@ async def read_chamber_image_frame(
             auth_payload = _create_chamber_auth_payload(access_code)
             writer.write(auth_payload)
             await writer.drain()
-
-            # Read the 16-byte header
-            header = await asyncio.wait_for(reader.readexactly(16), timeout=timeout)
-            if len(header) < 16:
-                logger.error("Chamber image: incomplete header received")
-                return None
-
-            # Parse payload size from header (little-endian uint32 at offset 0)
-            payload_size = struct.unpack("<I", header[0:4])[0]
-
-            if payload_size == 0 or payload_size > 10_000_000:  # Sanity check: max 10MB
-                logger.error("Chamber image: invalid payload size %s", payload_size)
-                return None
-
-            # Read the JPEG data
-            jpeg_data = await asyncio.wait_for(
-                reader.readexactly(payload_size),
-                timeout=timeout,
-            )
-
-            # Validate JPEG markers
-            if not jpeg_data.startswith(JPEG_START):
-                logger.error("Chamber image: data is not a valid JPEG (missing start marker)")
-                return None
-
-            if not jpeg_data.endswith(JPEG_END):
-                logger.warning("Chamber image: JPEG missing end marker, may be truncated")
-
-            logger.debug("Chamber image: received %s bytes", len(jpeg_data))
-            return jpeg_data
+            frame = await read_next_native_chamber_frame(reader, timeout=timeout)
+            if frame is not None:
+                logger.debug("Chamber image: received %s bytes", len(frame.jpeg))
+                return frame.jpeg
+            return None
 
         finally:
             writer.close()
@@ -483,24 +462,37 @@ async def generate_chamber_image_stream(
 
 async def read_next_chamber_frame(reader: asyncio.StreamReader, timeout: float = 10.0) -> bytes | None:
     """Read the next JPEG frame from an established chamber image connection."""
+    frame = await read_next_native_chamber_frame(reader, timeout)
+    return frame.jpeg if frame is not None else None
+
+
+async def read_next_native_chamber_frame(
+    reader: asyncio.StreamReader,
+    timeout: float = 10.0,
+) -> NativeChamberFrame | None:
+    """Read one complete native frame without discarding its protocol header."""
     try:
-        # Read the 16-byte header
-        header = await asyncio.wait_for(reader.readexactly(16), timeout=timeout)
+        header = await asyncio.wait_for(reader.readexactly(CHAMBER_FRAME_HEADER_SIZE), timeout=timeout)
 
         # Parse payload size from header (little-endian uint32 at offset 0)
         payload_size = struct.unpack("<I", header[0:4])[0]
 
-        if payload_size == 0 or payload_size > 10_000_000:
+        if payload_size == 0 or payload_size > MAX_CHAMBER_FRAME_SIZE:
             logger.error("Chamber image: invalid payload size %s", payload_size)
             return None
 
-        # Read the JPEG data
         jpeg_data = await asyncio.wait_for(
             reader.readexactly(payload_size),
             timeout=timeout,
         )
 
-        return jpeg_data
+        if not jpeg_data.startswith(JPEG_START):
+            logger.error("Chamber image: data is not a valid JPEG (missing start marker)")
+            return None
+        if not jpeg_data.endswith(JPEG_END):
+            logger.warning("Chamber image: JPEG missing end marker, may be truncated")
+
+        return NativeChamberFrame(header=header, jpeg=jpeg_data)
 
     except asyncio.IncompleteReadError:
         logger.warning("Chamber image: connection closed by printer")
@@ -511,6 +503,49 @@ async def read_next_chamber_frame(reader: asyncio.StreamReader, timeout: float =
     except Exception as e:
         logger.error("Chamber image: error reading frame: %s", e)
         return None
+
+
+async def generate_native_chamber_frames(
+    ip_address: str,
+    access_code: str,
+    stop_event: asyncio.Event,
+    *,
+    frame_timeout: float = 30.0,
+    reconnect_delay: float = 1.0,
+) -> AsyncGenerator[NativeChamberFrame, None]:
+    """Yield exact port-6000 frames, reconnecting while consumers remain.
+
+    Every failed or ended connection is fully closed before another is opened,
+    preserving the physical printer's single-upstream invariant.
+    """
+    while not stop_event.is_set():
+        connection = await generate_chamber_image_stream(ip_address, access_code)
+        if connection is None:
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=reconnect_delay)
+            except TimeoutError:
+                continue
+            break
+
+        reader, writer = connection
+        try:
+            while not stop_event.is_set():
+                frame = await read_next_native_chamber_frame(reader, timeout=frame_timeout)
+                if frame is None:
+                    break
+                yield frame
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
+
+        if not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=reconnect_delay)
+            except TimeoutError:
+                continue
 
 
 async def capture_camera_frame(
